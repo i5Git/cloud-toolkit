@@ -1,0 +1,7 @@
+*.log
+*.tmp
+*.swp
+.DS_Store
+.idea/
+.vscode/
+SHA256SUMS
