@@ -117,8 +117,15 @@ test_global_accelerator_cleanup_order_and_failure() {
   fi
 }
 
+test_jq_preserves_disabled_false() {
+  local enabled
+  enabled="$(printf '%s\n' '{"Accelerator":{"Enabled":false,"Status":"DEPLOYED"}}' | jq -r 'if (.Accelerator | has("Enabled")) then .Accelerator.Enabled else empty end')"
+  [[ "$enabled" == "false" ]] || fail "Disabled AWS accelerator was rendered as '$enabled'"
+}
+
 test_vultr_uses_attached_ip_without_label_prefix
 test_vultr_refuses_to_create_when_reserved_ip_list_fails
 test_global_accelerator_cleanup_order_and_failure
+test_jq_preserves_disabled_false
 
 echo "Logic tests passed: Vultr adoption/failure guard and AWS cleanup order/failure guard."

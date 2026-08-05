@@ -4,6 +4,14 @@ All notable changes to Cloud Toolkit are documented here.
 
 The project follows semantic versioning.
 
+## [1.0.2] - 2026-08-05
+
+### Fixed
+
+- AWS Global Accelerator deletion now preserves the boolean `false` returned
+  by `Enabled` instead of treating it as missing, so the deletion wait loop
+  completes after the accelerator is disabled.
+
 ## [1.0.1] - 2026-08-05
 
 ### Fixed
