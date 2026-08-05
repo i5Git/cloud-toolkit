@@ -57,7 +57,7 @@ cloud-toolkit
 
 ```text
 +------------------------------------------------------------------+
-| CLOUD TOOLKIT  v1.0.4                                            |
+| CLOUD TOOLKIT  v1.0.5                                            |
 | IP rotation, Cloudflare DNS, tunnels and forwarding              |
 +------------------------------------------------------------------+
 

@@ -4,6 +4,13 @@ All notable changes to Cloud Toolkit are documented here.
 
 The project follows semantic versioning.
 
+## [1.0.5] - 2026-08-05
+
+### Fixed
+
+- An empty Reserved IP list is now treated as a valid “no current IP” result,
+  allowing Vultr creation and attachment to continue.
+
 ## [1.0.4] - 2026-08-05
 
 ### Fixed
