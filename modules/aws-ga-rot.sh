@@ -291,6 +291,24 @@ wait_accelerator_deployed() {
   return 1
 }
 
+wait_accelerator_disabled() {
+  local arn="$1" label="${2:-accelerator}" i json enabled status
+  for i in {1..90}; do
+    json="$(get_accelerator_json "$arn")"
+    enabled="$(echo "$json" | jq -r '.Accelerator.Enabled // empty' 2>/dev/null || true)"
+    status="$(echo "$json" | jq -r '.Accelerator.Status // empty' 2>/dev/null || true)"
+    if [[ "$enabled" == "false" && "$status" == "DEPLOYED" ]]; then
+      log "$label is disabled and stable."
+      return 0
+    fi
+    [[ -z "$status" ]] && { warn "$label not found while waiting for disable."; return 1; }
+    info "Waiting for $label to finish disabling... enabled=$enabled status=$status"
+    sleep 5
+  done
+  err "$label did not finish disabling in time."
+  return 1
+}
+
 discover_accelerator() {
   aws_auth_setup || return 1
   load_config
@@ -454,22 +472,47 @@ create_replacement_accelerator() {
 }
 
 delete_all_listener_tree() {
-  local arn="$1" listeners_json lcount i listener_arn groups_json gcount j group_arn
-  listeners_json="$(aws_cli globalaccelerator list-listeners --accelerator-arn "$arn" --output json 2>/dev/null || echo '{"Listeners":[] }')"
+  local arn="$1" listeners_json lcount i listener_arn groups_json gcount j group_arn failed
+  failed=0
+  if ! listeners_json="$(aws_cli globalaccelerator list-listeners --accelerator-arn "$arn" --output json 2>/dev/null)"; then
+    err "Could not list listeners for accelerator: $arn"
+    return 1
+  fi
+  if ! echo "$listeners_json" | jq -e '.Listeners | type == "array"' >/dev/null 2>&1; then
+    err "AWS returned an invalid listener list for accelerator: $arn"
+    return 1
+  fi
   lcount="$(echo "$listeners_json" | jq '.Listeners | length' 2>/dev/null || echo 0)"
 
   for ((i=0; i<lcount; i++)); do
     listener_arn="$(echo "$listeners_json" | jq -r ".Listeners[$i].ListenerArn")"
-    groups_json="$(aws_cli globalaccelerator list-endpoint-groups --listener-arn "$listener_arn" --output json 2>/dev/null || echo '{"EndpointGroups":[] }')"
+    if ! groups_json="$(aws_cli globalaccelerator list-endpoint-groups --listener-arn "$listener_arn" --output json 2>/dev/null)"; then
+      err "Could not list endpoint groups for listener: $listener_arn"
+      failed=1
+      continue
+    fi
+    if ! echo "$groups_json" | jq -e '.EndpointGroups | type == "array"' >/dev/null 2>&1; then
+      err "AWS returned an invalid endpoint-group list for listener: $listener_arn"
+      failed=1
+      continue
+    fi
     gcount="$(echo "$groups_json" | jq '.EndpointGroups | length' 2>/dev/null || echo 0)"
     for ((j=0; j<gcount; j++)); do
       group_arn="$(echo "$groups_json" | jq -r ".EndpointGroups[$j].EndpointGroupArn")"
       info "Deleting endpoint group: $group_arn"
-      aws_cli globalaccelerator delete-endpoint-group --endpoint-group-arn "$group_arn" >/dev/null 2>&1 || warn "Could not delete endpoint group: $group_arn"
+      if ! aws_cli globalaccelerator delete-endpoint-group --endpoint-group-arn "$group_arn" >/dev/null 2>&1; then
+        warn "Could not delete endpoint group: $group_arn"
+        failed=1
+      fi
     done
     info "Deleting listener: $listener_arn"
-    aws_cli globalaccelerator delete-listener --listener-arn "$listener_arn" >/dev/null 2>&1 || warn "Could not delete listener: $listener_arn"
+    if ! aws_cli globalaccelerator delete-listener --listener-arn "$listener_arn" >/dev/null 2>&1; then
+      warn "Could not delete listener: $listener_arn"
+      failed=1
+    fi
   done
+
+  return "$failed"
 }
 
 delete_accelerator_safely() {
@@ -484,15 +527,98 @@ delete_accelerator_safely() {
   fi
 
   warn "Deleting old Global Accelerator: $name"
-  delete_all_listener_tree "$arn"
-  wait_accelerator_deployed "$arn" "accelerator after listener cleanup" || true
+  if ! delete_all_listener_tree "$arn"; then
+    err "Listener or endpoint-group cleanup failed. I will not delete accelerator '$name'."
+    return 1
+  fi
+  wait_accelerator_deployed "$arn" "accelerator after listener cleanup" || {
+    err "Accelerator '$name' did not stabilize after listener cleanup. I will not delete it."
+    return 1
+  }
   info "Disabling accelerator before deletion..."
-  aws_cli globalaccelerator update-accelerator --accelerator-arn "$arn" --no-enabled >/dev/null 2>&1 || warn "Could not disable accelerator, maybe already disabled or still updating."
-  wait_accelerator_deployed "$arn" "old accelerator after disable" || true
+  local enabled
+  enabled="$(get_accelerator_json "$arn" | jq -r '.Accelerator.Enabled // empty' 2>/dev/null || true)"
+  if [[ "$enabled" == "true" ]]; then
+    if ! aws_cli globalaccelerator update-accelerator --accelerator-arn "$arn" --no-enabled >/dev/null 2>&1; then
+      err "Could not disable accelerator '$name'. I will not delete it."
+      return 1
+    fi
+  fi
+  wait_accelerator_disabled "$arn" "old accelerator after disable" || return 1
   if aws_cli globalaccelerator delete-accelerator --accelerator-arn "$arn" >/dev/null 2>&1; then
     log "Deleted old accelerator: $name"
   else
     warn "Could not delete old accelerator. Check it manually in AWS to avoid extra charges."
+    return 1
+  fi
+}
+
+manage_accelerators() {
+  aws_auth_setup || return 1
+  load_config
+
+  local list_json count i arn name enabled status ips dns choice selected_arn selected_name selected_ips selected_dns confirmation
+  info "Discovering AWS Global Accelerators..."
+  list_json="$(aws_cli globalaccelerator list-accelerators --output json)" || {
+    err "Could not list Global Accelerators. Check IAM permissions."
+    return 1
+  }
+  if ! echo "$list_json" | jq -e '.Accelerators | type == "array"' >/dev/null 2>&1; then
+    err "AWS returned an invalid Global Accelerator list."
+    return 1
+  fi
+  count="$(echo "$list_json" | jq '.Accelerators | length')"
+  if [[ "$count" -eq 0 ]]; then
+    warn "No standard Global Accelerators found."
+    return 0
+  fi
+
+  echo
+  echo "${BOLD}Global Accelerators${RESET}"
+  printf "  %2s) %-34s %-8s %-12s %-31s %s\n" "#" "Name" "Enabled" "Status" "IPv4 addresses" "DNS name"
+  for ((i=0; i<count; i++)); do
+    name="$(echo "$list_json" | jq -r ".Accelerators[$i].Name")"
+    arn="$(echo "$list_json" | jq -r ".Accelerators[$i].AcceleratorArn")"
+    enabled="$(echo "$list_json" | jq -r ".Accelerators[$i].Enabled")"
+    status="$(echo "$list_json" | jq -r ".Accelerators[$i].Status")"
+    ips="$(echo "$list_json" | jq -r ".Accelerators[$i].IpSets[]?.IpAddresses[]? | select(test(\"^[0-9]+\\\\.\"))" | paste -sd ',' -)"
+    dns="$(echo "$list_json" | jq -r ".Accelerators[$i].DnsName // \"-\"")"
+    printf "  %2d) %-34s %-8s %-12s %-31s %s\n" "$((i+1))" "${name:0:34}" "$enabled" "$status" "${ips:-none}" "$dns"
+  done
+
+  choice="$(ask "Choose accelerator to delete" "")"
+  if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > count )); then
+    err "Invalid accelerator choice."
+    return 1
+  fi
+
+  selected_arn="$(echo "$list_json" | jq -r ".Accelerators[$((choice-1))].AcceleratorArn")"
+  selected_name="$(echo "$list_json" | jq -r ".Accelerators[$((choice-1))].Name")"
+  selected_ips="$(echo "$list_json" | jq -r ".Accelerators[$((choice-1))].IpSets[]?.IpAddresses[]? | select(test(\"^[0-9]+\\\\.\"))" | paste -sd ',' -)"
+  selected_dns="$(echo "$list_json" | jq -r ".Accelerators[$((choice-1))].DnsName // \"-\"")"
+
+  echo
+  warn "This permanently deletes '$selected_name'."
+  echo "  ARN:  $selected_arn"
+  echo "  IPv4: ${selected_ips:-unknown}"
+  echo "  DNS:  $selected_dns"
+  warn "AWS will permanently release its static IP addresses. Existing DNS records will not be changed."
+  if [[ "$selected_arn" == "${CURRENT_ACCELERATOR_ARN:-}" ]]; then
+    warn "This is the accelerator currently saved for rotation."
+  fi
+  read -r -p "Type DELETE to continue: " confirmation || true
+  [[ "$confirmation" == "DELETE" ]] || { warn "Deletion cancelled."; return 0; }
+
+  if delete_accelerator_safely "$selected_arn" 0; then
+    if [[ "$selected_arn" == "${CURRENT_ACCELERATOR_ARN:-}" ]]; then
+      set_conf CURRENT_ACCELERATOR_ARN ""
+      set_conf CURRENT_ACCELERATOR_NAME ""
+      warn "The deleted accelerator was the saved rotation target. Run discovery again before refreshing."
+    fi
+    log "Global Accelerator deletion completed."
+  else
+    err "Global Accelerator deletion did not complete. The resource was left in AWS for manual inspection."
+    return 1
   fi
 }
 
@@ -923,7 +1049,8 @@ menu() {
     echo "  7) Set/change automatic refresh interval"
     echo "  8) Show status"
     echo "  9) Disable automatic refresh"
-    echo " 10) Show IAM permissions needed"
+    echo " 10) Manage/delete a Global Accelerator"
+    echo " 11) Show IAM permissions needed"
     echo "  0) Exit"
     echo
     local choice
@@ -939,7 +1066,8 @@ menu() {
       7) setup_timer; pause ;;
       8) status; pause ;;
       9) disable_timer; pause ;;
-      10) show_iam_help; pause ;;
+      10) manage_accelerators; pause ;;
+      11) show_iam_help; pause ;;
       0) exit 0 ;;
       *) warn "Invalid choice"; pause ;;
     esac
@@ -957,6 +1085,9 @@ case "${1:-}" in
     ;;
   --iam)
     show_iam_help
+    ;;
+  --manage|manage)
+    manage_accelerators
     ;;
   *)
     menu

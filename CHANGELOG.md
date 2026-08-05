@@ -4,6 +4,22 @@ All notable changes to Cloud Toolkit are documented here.
 
 The project follows semantic versioning.
 
+## [1.0.1] - 2026-08-05
+
+### Fixed
+
+- Vultr now adopts the existing Reserved IP attached to the selected instance
+  even when its label was not created by Cloud Toolkit.
+- Vultr refresh now detaches and releases the replaced Reserved IP by default
+  after the new IP and DNS record succeed, preventing orphaned IPs and repeat
+  accumulation.
+- Vultr setup lets you choose which attached Reserved IP is the current one
+  when an instance has more than one.
+- AWS Global Accelerator now has an interactive management/deletion option
+  with typed confirmation and dependency-safe cleanup.
+- AWS Global Accelerator deletion now stops if listener cleanup, disabling, or
+  stabilization fails.
+
 ## [1.0.0] - 2026-07-19
 
 ### Added

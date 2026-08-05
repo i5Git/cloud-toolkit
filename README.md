@@ -21,6 +21,12 @@ AWS tools can share one AWS profile. All rotators can share one Cloudflare API
 token while retaining separate domains, zones, records, cloud resources, and
 refresh timers.
 
+Vultr replacement treats the Reserved IP currently attached to the selected
+instance as the active IP, even if it has a different label. After a successful
+DNS update, the old Reserved IP is detached and released by default so the
+instance does not accumulate extra IPs. The setup flow asks before enabling
+that cleanup.
+
 ## Quick installation
 
 ```bash
@@ -49,7 +55,7 @@ cloud-toolkit
 
 ```text
 +------------------------------------------------------------------+
-| CLOUD TOOLKIT  v1.0.0                                            |
+| CLOUD TOOLKIT  v1.0.1                                            |
 | IP rotation, Cloudflare DNS, tunnels and forwarding              |
 +------------------------------------------------------------------+
 
@@ -102,6 +108,7 @@ cloud-toolkit --version
 cloud-toolkit aws-eip --status
 cloud-toolkit aws-eip --refresh --quiet
 cloud-toolkit aws-ga --status
+cloud-toolkit aws-ga --manage
 cloud-toolkit azure --status
 cloud-toolkit vultr --status
 cloud-toolkit tunnel
@@ -109,6 +116,11 @@ cloud-toolkit tunnel
 
 Provider arguments are passed directly to the embedded provider script. This
 keeps existing systemd timer and automation behavior compatible.
+
+The AWS Global Accelerator menu includes `Manage/delete a Global Accelerator`.
+Deletion requires typing `DELETE`, removes listeners and endpoint groups,
+disables the accelerator, waits for it to stabilize, and then deletes it.
+AWS static IPs are permanently released when an accelerator is deleted.
 
 ## Compatibility
 
