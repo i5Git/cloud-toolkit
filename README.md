@@ -25,7 +25,9 @@ Vultr replacement treats the Reserved IP currently attached to the selected
 instance as the active IP, even if it has a different label. After a successful
 DNS update, the old Reserved IP is detached and released by default so the
 instance does not accumulate extra IPs. The setup flow asks before enabling
-that cleanup.
+that cleanup. When no Reserved IP exists, setup creates one, waits for Vultr
+to expose it, attaches it to the selected instance, and verifies the
+attachment before continuing.
 
 ## Quick installation
 
@@ -55,7 +57,7 @@ cloud-toolkit
 
 ```text
 +------------------------------------------------------------------+
-| CLOUD TOOLKIT  v1.0.2                                            |
+| CLOUD TOOLKIT  v1.0.3                                            |
 | IP rotation, Cloudflare DNS, tunnels and forwarding              |
 +------------------------------------------------------------------+
 
