@@ -288,6 +288,18 @@ EOF2
   fi
 }
 
+finish_vultr_discovery() {
+  local attached_count="$1"
+  if [[ "$attached_count" -eq 0 ]]; then
+    warn "No Reserved IP is attached to this instance. Creating and attaching one now..."
+    create_or_verify_secondary || return 1
+  else
+    log "Vultr config saved."
+    echo
+    show_config_short
+  fi
+}
+
 vultr_login_and_discover() {
   install_requirements || return 1
   load_config
@@ -402,9 +414,7 @@ vultr_login_and_discover() {
     set_conf CURRENT_RESERVED_IP ""
   fi
 
-  log "Vultr config saved."
-  echo
-  show_config_short
+  finish_vultr_discovery "$attached_count" || return 1
 }
 
 get_reserved_ip_json() {
