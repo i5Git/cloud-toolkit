@@ -4,6 +4,17 @@ All notable changes to Cloud Toolkit are documented here.
 
 The project follows semantic versioning.
 
+## [1.0.6] - 2026-08-05
+
+### Fixed
+
+- Vultr refresh now actually releases old Reserved IP resources through the
+  REST delete endpoint.
+- Detachment is verified before release.
+- Cleanup errors are reported instead of silently ignored.
+- Older toolkit-labeled Reserved IP leftovers are cleaned while preserving the
+  newly active IP.
+
 ## [1.0.5] - 2026-08-05
 
 ### Fixed

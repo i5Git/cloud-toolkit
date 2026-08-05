@@ -28,6 +28,8 @@ instance does not accumulate extra IPs. The setup flow asks before enabling
 that cleanup. When no Reserved IP exists, setup creates one, waits for Vultr
 to expose it, attaches it to the selected instance, and verifies the
 attachment before continuing.
+Refresh cleanup uses the Vultr REST delete operation and verifies that old
+toolkit-managed IPs are no longer listed.
 
 ## Quick installation
 
@@ -57,7 +59,7 @@ cloud-toolkit
 
 ```text
 +------------------------------------------------------------------+
-| CLOUD TOOLKIT  v1.0.5                                            |
+| CLOUD TOOLKIT  v1.0.6                                            |
 | IP rotation, Cloudflare DNS, tunnels and forwarding              |
 +------------------------------------------------------------------+
 

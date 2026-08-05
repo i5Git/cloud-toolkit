@@ -193,6 +193,24 @@ test_vultr_discovery_auto_creates_when_none_attached() {
   [[ "$CREATE_OR_VERIFY_CALLED" -eq 0 ]] || fail "Vultr discovery created an IP when one was already attached"
 }
 
+test_vultr_release_uses_rest_delete() {
+  load_functions "$ROOT_DIR/modules/vultr-cf-ip-rotator.sh" "$TMP_DIR/vultr-release-functions.sh"
+  load_config() { :; }
+  detach_reserved_ip() { return 0; }
+  wait_reserved_ip_deleted() { return 0; }
+  API_METHOD=""
+  API_ENDPOINT=""
+  vultr_api_request() {
+    API_METHOD="$1"
+    API_ENDPOINT="$2"
+    return 0
+  }
+
+  delete_reserved_ip "old-ip" || fail "Vultr release path failed"
+  [[ "$API_METHOD" == "DELETE" ]] || fail "Vultr release did not use DELETE"
+  [[ "$API_ENDPOINT" == "/reserved-ips/old-ip" ]] || fail "Vultr release used endpoint '$API_ENDPOINT'"
+}
+
 test_global_accelerator_cleanup_order_and_failure() {
   load_functions "$ROOT_DIR/modules/aws-ga-rot.sh" "$TMP_DIR/aws-functions.sh"
   CALL_LOG="$TMP_DIR/aws-calls.log"
@@ -248,6 +266,7 @@ test_vultr_creates_and_attaches_new_ip
 test_vultr_api_fallback_creates_ip
 test_vultr_attach_api_fallback
 test_vultr_discovery_auto_creates_when_none_attached
+test_vultr_release_uses_rest_delete
 test_global_accelerator_cleanup_order_and_failure
 test_jq_preserves_disabled_false
 
