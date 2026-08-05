@@ -24,6 +24,7 @@ scripts=(
   "uninstall.sh"
   "scripts/build-bundle.sh"
   "scripts/validate.sh"
+  "scripts/test-logic.sh"
   "modules/aws-rotator.sh"
   "modules/aws-ga-rot.sh"
   "modules/azure-rotator.sh"

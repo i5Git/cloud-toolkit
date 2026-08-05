@@ -12,6 +12,7 @@ TIMER_NAME="refreship-vultr.timer"
 SERVICE_NAME="refreship-vultr.service"
 RIP_PREFIX="refreship-rip"
 DEFAULT_LINUX_PREFIX="32"
+DEFAULT_DELETE_REPLACED_RESERVED_IP="true"
 VULTR_CLI_CONFIG="/root/.vultr-cli.yaml"
 
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
@@ -353,13 +354,37 @@ vultr_login_and_discover() {
 
   echo
   echo "${BOLD}Reserved IPs already attached to this instance${RESET}"
-  local rips_json attached_count
-  rips_json="$(vc_json reserved-ip list --per-page 500 2>/dev/null || echo '{}')"
+  local rips_json attached_count rip_choice selected_rip_id selected_rip_ip selected_rip_prefix
+  if ! rips_json="$(vc_json reserved-ip list --per-page 500 2>/dev/null)"; then
+    err "Could not list Reserved IPs for the selected instance."
+    return 1
+  fi
+  if ! echo "$rips_json" | jq -e 'type == "array" or (type == "object" and (has("reserved_ips") or has("reserved_ip")))' >/dev/null 2>&1; then
+    err "Vultr returned an invalid Reserved IP list."
+    return 1
+  fi
   attached_count="$(echo "$rips_json" | jq --arg iid "$id" "$jq_reserved_ips | map(select((.instance_id // \"\") == \$iid)) | length" 2>/dev/null || echo 0)"
   if [[ "$attached_count" -gt 0 ]]; then
-    echo "$rips_json" | jq -r --arg iid "$id" "$jq_reserved_ips | map(select((.instance_id // \"\") == \$iid))[] | \"  - \(.ip // .subnet // \"unknown-ip\")  id=\(.id)  label=\(.label // \"\")\""
+    echo "$rips_json" | jq -r --arg iid "$id" "$jq_reserved_ips | map(select((.instance_id // \"\") == \$iid)) | to_entries[] | \"  \(.key + 1)) \(.value.ip // .value.subnet // \"unknown-ip\")  id=\(.value.id)  label=\(.value.label // \"\")\""
+    rip_choice="1"
+    if [[ "$attached_count" -gt 1 ]]; then
+      rip_choice="$(ask "Choose the current Reserved IP to replace" "1")"
+      if ! [[ "$rip_choice" =~ ^[0-9]+$ ]] || (( rip_choice < 1 || rip_choice > attached_count )); then
+        err "Invalid Reserved IP choice."
+        return 1
+      fi
+    fi
+    selected_rip_id="$(echo "$rips_json" | jq -r --arg iid "$id" --argjson n "$rip_choice" "$jq_reserved_ips | map(select((.instance_id // \"\") == \$iid)) | .[\$n - 1].id // empty")"
+    selected_rip_ip="$(get_reserved_ip_address "$selected_rip_id")"
+    selected_rip_prefix="$(get_reserved_ip_prefix "$selected_rip_id")"
+    set_conf CURRENT_RESERVED_IP_ID "$selected_rip_id"
+    set_conf CURRENT_RESERVED_IP "$selected_rip_ip"
+    set_conf LINUX_PREFIX "$selected_rip_prefix"
+    log "Selected existing attached Reserved IP: $selected_rip_ip ($selected_rip_id)"
   else
     echo "  none"
+    set_conf CURRENT_RESERVED_IP_ID ""
+    set_conf CURRENT_RESERVED_IP ""
   fi
 
   log "Vultr config saved."
@@ -371,13 +396,6 @@ get_reserved_ip_json() {
   local rip_id="$1"
   [[ -z "$rip_id" ]] && return 0
   vc_json reserved-ip get "$rip_id" 2>/dev/null || true
-}
-
-get_reserved_ip_field() {
-  local rip_id="$1" field="$2" json
-  json="$(get_reserved_ip_json "$rip_id")"
-  [[ -z "$json" ]] && return 0
-  echo "$json" | jq -r --arg f "$field" "$jq_reserved_ips | .[0][\$f] // empty" 2>/dev/null || true
 }
 
 get_reserved_ip_address() {
@@ -400,8 +418,15 @@ get_reserved_ip_prefix() {
 
 find_current_managed_reserved_ip_id() {
   load_config
-  local rips_json by_saved by_label
-  rips_json="$(vc_json reserved-ip list --per-page 500 2>/dev/null || echo '{}')"
+  local rips_json by_saved by_label by_attached
+  if ! rips_json="$(vc_json reserved-ip list --per-page 500 2>/dev/null)"; then
+    err "Could not list Reserved IPs. I will not create another IP until Vultr responds normally."
+    return 1
+  fi
+  if ! echo "$rips_json" | jq -e 'type == "array" or (type == "object" and (has("reserved_ips") or has("reserved_ip")))' >/dev/null 2>&1; then
+    err "Vultr returned an invalid Reserved IP list. I will not create another IP."
+    return 1
+  fi
 
   if [[ -n "${CURRENT_RESERVED_IP_ID:-}" ]]; then
     by_saved="$(echo "$rips_json" | jq -r --arg id "$CURRENT_RESERVED_IP_ID" --arg iid "${INSTANCE_ID:-}" "$jq_reserved_ips | map(select(.id == \$id and ((.instance_id // \"\") == \$iid))) | .[0].id // empty" 2>/dev/null || true)"
@@ -409,7 +434,14 @@ find_current_managed_reserved_ip_id() {
   fi
 
   by_label="$(echo "$rips_json" | jq -r --arg prefix "${RIP_PREFIX:-$RIP_PREFIX}" --arg iid "${INSTANCE_ID:-}" "$jq_reserved_ips | map(select(((.instance_id // \"\") == \$iid) and ((.label // \"\") | startswith(\$prefix)))) | .[0].id // empty" 2>/dev/null || true)"
-  [[ -n "$by_label" ]] && echo "$by_label"
+  [[ -n "$by_label" ]] && { echo "$by_label"; return 0; }
+
+  # Existing Reserved IPs do not necessarily use this tool's label prefix.
+  # If the saved ID and label lookup both miss, adopt the first Reserved IP
+  # currently attached to the configured instance instead of creating another
+  # unmanaged IP on every refresh.
+  by_attached="$(echo "$rips_json" | jq -r --arg iid "${INSTANCE_ID:-}" "$jq_reserved_ips | map(select((.instance_id // \"\") == \$iid)) | .[0].id // empty" 2>/dev/null || true)"
+  [[ -n "$by_attached" ]] && echo "$by_attached"
 }
 
 find_reserved_ip_id_by_label() {
@@ -525,14 +557,16 @@ create_or_verify_secondary() {
   write_vultr_cli_config
   missing_config VULTR_API_KEY INSTANCE_ID REGION || return 1
 
-  local current_id current_ip current_prefix label
-  current_id="$(find_current_managed_reserved_ip_id)"
+  local current_id current_ip current_prefix label delete_replaced had_existing
+  current_id="$(find_current_managed_reserved_ip_id)" || return 1
+  had_existing=0
 
   if [[ -z "$current_id" ]]; then
     label="${RIP_PREFIX:-$RIP_PREFIX}-initial-$(date +%Y%m%d%H%M%S)"
     current_id="$(create_reserved_ip "$label")" || return 1
     attach_reserved_ip "$current_id" || { delete_reserved_ip "$current_id"; return 1; }
   else
+    had_existing=1
     info "Found managed Reserved IP already attached: $current_id"
   fi
 
@@ -541,6 +575,20 @@ create_or_verify_secondary() {
   if [[ -z "$current_ip" ]]; then
     err "Could not read the Reserved IP address for $current_id."
     return 1
+  fi
+
+  delete_replaced="${DELETE_REPLACED_RESERVED_IP:-$DEFAULT_DELETE_REPLACED_RESERVED_IP}"
+  if (( had_existing )) && [[ -z "${DELETE_REPLACED_RESERVED_IP+x}" ]]; then
+    if ask_yes_no "After a successful DNS update, detach and delete the old Reserved IP $current_ip" "y"; then
+      delete_replaced="true"
+    else
+      delete_replaced="false"
+      warn "The old Reserved IP will be kept. This can leave multiple Reserved IPs attached or billed."
+    fi
+    set_conf DELETE_REPLACED_RESERVED_IP "$delete_replaced"
+  elif (( ! had_existing )); then
+    delete_replaced="${DELETE_REPLACED_RESERVED_IP:-$DEFAULT_DELETE_REPLACED_RESERVED_IP}"
+    set_conf DELETE_REPLACED_RESERVED_IP "$delete_replaced"
   fi
 
   set_conf CURRENT_RESERVED_IP_ID "$current_id"
@@ -555,6 +603,7 @@ create_or_verify_secondary() {
   echo "  Reserved IP ID: $current_id"
   echo "  Public IP:      $current_ip"
   echo "  Linux prefix:   /$current_prefix"
+  echo "  Delete replaced IP: $delete_replaced"
 
   ensure_linux_ip "$current_ip" "$current_prefix"
 
@@ -706,15 +755,13 @@ refresh_ip() {
     return 1
   fi
 
-  local old_id old_ip old_prefix old_label new_label new_id new_ip new_prefix cf_ok
-  old_id="$(find_current_managed_reserved_ip_id)"
+  local old_id old_ip old_prefix new_label new_id new_ip new_prefix cf_ok
+  old_id="$(find_current_managed_reserved_ip_id)" || return 1
   old_ip=""
   old_prefix="${LINUX_PREFIX:-$DEFAULT_LINUX_PREFIX}"
-  old_label=""
   if [[ -n "$old_id" ]]; then
     old_ip="$(get_reserved_ip_address "$old_id")"
     old_prefix="$(get_reserved_ip_prefix "$old_id")"
-    old_label="$(get_reserved_ip_field "$old_id" label)"
   fi
 
   new_label="${RIP_PREFIX:-$RIP_PREFIX}-$(date +%Y%m%d%H%M%S)"
@@ -756,14 +803,12 @@ refresh_ip() {
   set_conf CURRENT_RESERVED_IP "$new_ip"
   set_conf LINUX_PREFIX "$new_prefix"
 
-  if [[ -n "$old_id" && "$old_id" != "$new_id" ]]; then
+  if [[ -n "$old_id" && "$old_id" != "$new_id" && "${DELETE_REPLACED_RESERVED_IP:-$DEFAULT_DELETE_REPLACED_RESERVED_IP}" == "true" ]]; then
     remove_linux_ip "$old_ip" "$old_prefix"
-    if [[ "$old_label" == "${RIP_PREFIX:-$RIP_PREFIX}"* ]]; then
-      detach_reserved_ip "$old_id"
-      delete_reserved_ip "$old_id"
-    else
-      warn "Old Reserved IP '$old_id' label '$old_label' was not created by this tool, so I did not delete it. Detach/delete it manually if you want."
-    fi
+    detach_reserved_ip "$old_id"
+    delete_reserved_ip "$old_id"
+  elif [[ -n "$old_id" && "$old_id" != "$new_id" ]]; then
+    warn "Old Reserved IP '$old_id' ($old_ip) was kept by configuration."
   fi
 
   log "Done: $SUBDOMAIN now points to $new_ip"
@@ -853,6 +898,7 @@ show_config_short() {
   echo "  Reserved IP prefix:  ${RIP_PREFIX:-$RIP_PREFIX}"
   echo "  Current RIP ID:      ${CURRENT_RESERVED_IP_ID:-}"
   echo "  Current RIP IP:      ${CURRENT_RESERVED_IP:-}"
+  echo "  Delete replaced IP:  ${DELETE_REPLACED_RESERVED_IP:-$DEFAULT_DELETE_REPLACED_RESERVED_IP}"
   echo "  Linux prefix:        /${LINUX_PREFIX:-$DEFAULT_LINUX_PREFIX}"
   echo "  Domain:              ${DOMAIN:-}"
   echo "  Subdomain:           ${SUBDOMAIN:-}"
@@ -940,7 +986,7 @@ menu() {
     echo "  3) Vultr API key + discover instance"
     echo "  4) Create/verify attached Reserved IP"
     echo "  5) Cloudflare setup"
-    echo "  6) Refresh IP now"
+    echo "  6) Replace current Reserved IP now"
     echo "  7) Set/change automatic refresh interval"
     echo "  8) Show status"
     echo "  9) Disable automatic refresh"
