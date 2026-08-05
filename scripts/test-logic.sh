@@ -75,6 +75,87 @@ test_vultr_refuses_to_create_when_reserved_ip_list_fails() {
   fi
 }
 
+test_vultr_creates_and_attaches_new_ip() {
+  load_functions "$ROOT_DIR/modules/vultr-cf-ip-rotator.sh" "$TMP_DIR/vultr-create-functions.sh"
+  jq_reserved_ips='def items:
+    if type == "array" then .
+    elif has("reserved_ips") then .reserved_ips
+    elif has("reserved_ip") then [.reserved_ip]
+    else [] end;
+    items'
+  VULTR_API_KEY="test-key"
+  REGION="ewr"
+  INSTANCE_ID="server-1"
+  load_config() { :; }
+  info() { :; }
+  warn() { :; }
+  err() { :; }
+  vc_json() {
+    [[ "$1" == "reserved-ip" && "$2" == "create" ]] || return 1
+    printf '%s\n' '{"reserved_ip":{"id":"new-ip","ip":"203.0.113.20"}}'
+  }
+  ATTACH_ARGS=""
+  vc() {
+    ATTACH_ARGS="$*"
+    return 0
+  }
+  wait_reserved_ip_attached() { return 0; }
+
+  result="$(create_reserved_ip "refreship-rip-test")"
+  [[ "$result" == "new-ip" ]] || fail "Vultr create returned '$result' instead of new-ip"
+  attach_reserved_ip "$result" || fail "Vultr attach path failed for a new Reserved IP"
+  [[ "$ATTACH_ARGS" == *"reserved-ip attach new-ip --instance-id=server-1"* ]] ||
+    fail "Vultr attach command did not include the created ID and instance ID"
+}
+
+test_vultr_api_fallback_creates_ip() {
+  load_functions "$ROOT_DIR/modules/vultr-cf-ip-rotator.sh" "$TMP_DIR/vultr-api-fallback-functions.sh"
+  jq_reserved_ips='def items:
+    if type == "array" then .
+    elif has("reserved_ips") then .reserved_ips
+    elif has("reserved_ip") then [.reserved_ip]
+    else [] end;
+    items'
+  VULTR_API_KEY="test-key"
+  REGION="ewr"
+  INSTANCE_ID="server-1"
+  load_config() { :; }
+  info() { :; }
+  warn() { :; }
+  err() { :; }
+  vc_json() { return 1; }
+  wait_reserved_ip_id_by_label() { return 1; }
+  vultr_api_request() {
+    printf '%s\n' '{"reserved_ip":{"id":"api-ip","ip":"203.0.113.21"}}'
+  }
+
+  result="$(create_reserved_ip "refreship-rip-api-test")"
+  [[ "$result" == "api-ip" ]] || fail "Vultr API fallback returned '$result' instead of api-ip"
+}
+
+test_vultr_attach_api_fallback() {
+  load_functions "$ROOT_DIR/modules/vultr-cf-ip-rotator.sh" "$TMP_DIR/vultr-attach-fallback-functions.sh"
+  INSTANCE_ID="server-1"
+  load_config() { :; }
+  info() { :; }
+  warn() { :; }
+  err() { :; }
+  vc() { return 1; }
+  ATTACH_WAIT_COUNT=0
+  wait_reserved_ip_attached() {
+    ATTACH_WAIT_COUNT=$((ATTACH_WAIT_COUNT + 1))
+    (( ATTACH_WAIT_COUNT >= 2 ))
+  }
+  API_ATTACH_CALLED=0
+  attach_reserved_ip_api() {
+    API_ATTACH_CALLED=1
+    return 0
+  }
+
+  attach_reserved_ip "api-ip" || fail "Vultr API attach fallback failed"
+  [[ "$API_ATTACH_CALLED" -eq 1 ]] || fail "Vultr API attach fallback was not called"
+}
+
 test_global_accelerator_cleanup_order_and_failure() {
   load_functions "$ROOT_DIR/modules/aws-ga-rot.sh" "$TMP_DIR/aws-functions.sh"
   CALL_LOG="$TMP_DIR/aws-calls.log"
@@ -125,7 +206,10 @@ test_jq_preserves_disabled_false() {
 
 test_vultr_uses_attached_ip_without_label_prefix
 test_vultr_refuses_to_create_when_reserved_ip_list_fails
+test_vultr_creates_and_attaches_new_ip
+test_vultr_api_fallback_creates_ip
+test_vultr_attach_api_fallback
 test_global_accelerator_cleanup_order_and_failure
 test_jq_preserves_disabled_false
 
-echo "Logic tests passed: Vultr adoption/failure guard and AWS cleanup order/failure guard."
+echo "Logic tests passed: Vultr create/attach/adoption/failure guards and AWS cleanup order/failure guard."

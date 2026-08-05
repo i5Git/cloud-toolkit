@@ -4,6 +4,16 @@ All notable changes to Cloud Toolkit are documented here.
 
 The project follows semantic versioning.
 
+## [1.0.3] - 2026-08-05
+
+### Fixed
+
+- Vultr setup now reliably creates and attaches a Reserved IP when the
+  selected instance has none.
+- Added polling for eventual consistency after creation.
+- Added REST API fallback when the CLI cannot create or attach reliably.
+- Added post-attach verification and clearer CLI/API error output.
+
 ## [1.0.2] - 2026-08-05
 
 ### Fixed

@@ -134,6 +134,21 @@ vc_json() {
   vultr-cli --config "$VULTR_CLI_CONFIG" -o json "$@"
 }
 
+vultr_api_request() {
+  local method="$1" endpoint="$2" data="${3:-}"
+  missing_config VULTR_API_KEY || return 1
+  if [[ -n "$data" ]]; then
+    curl -fsS -X "$method" "https://api.vultr.com/v2$endpoint" \
+      -H "Authorization: Bearer $VULTR_API_KEY" \
+      -H "Content-Type: application/json" \
+      --data "$data"
+  else
+    curl -fsS -X "$method" "https://api.vultr.com/v2$endpoint" \
+      -H "Authorization: Bearer $VULTR_API_KEY" \
+      -H "Content-Type: application/json"
+  fi
+}
+
 jq_instances='def items:
   if type == "array" then .
   elif has("instances") then .instances
@@ -446,17 +461,31 @@ find_current_managed_reserved_ip_id() {
 
 find_reserved_ip_id_by_label() {
   local label="$1" rips_json
-  rips_json="$(vc_json reserved-ip list --per-page 500 2>/dev/null || echo '{}')"
+  rips_json="$(vc_json reserved-ip list --per-page 500 2>/dev/null || true)"
   echo "$rips_json" | jq -r --arg label "$label" "$jq_reserved_ips | map(select((.label // \"\") == \$label)) | .[0].id // empty" 2>/dev/null || true
+}
+
+wait_reserved_ip_id_by_label() {
+  local label="$1" attempts="${2:-15}" attempt rip_id
+  for ((attempt=1; attempt<=attempts; attempt++)); do
+    rip_id="$(find_reserved_ip_id_by_label "$label")"
+    if [[ -n "$rip_id" ]]; then
+      echo "$rip_id"
+      return 0
+    fi
+    [[ "$attempt" -lt "$attempts" ]] && sleep 2
+  done
+  return 1
 }
 
 create_reserved_ip() {
   load_config
   missing_config VULTR_API_KEY REGION INSTANCE_ID || return 1
-  local label="$1" out rip_id rip_ip
+  local label="$1" out rip_id rip_ip cli_rc api_data api_out
 
   info "Creating new Vultr Reserved IP in region '$REGION': $label" >&2
-  out="$(vc_json reserved-ip create --region="$REGION" --type="v4" --label="$label" 2>/tmp/refreship-vultr-rip-create.err || true)"
+  cli_rc=0
+  out="$(vc_json reserved-ip create --region="$REGION" --type="v4" --label="$label" 2>/tmp/refreship-vultr-rip-create.err)" || cli_rc=$?
 
   if [[ -n "$out" ]] && echo "$out" | jq . >/dev/null 2>&1; then
     rip_id="$(echo "$out" | jq -r "$jq_reserved_ips | .[0].id // empty" 2>/dev/null || true)"
@@ -465,40 +494,106 @@ create_reserved_ip() {
     rip_id=""
   fi
 
-  # Some vultr-cli builds return a text confirmation instead of the object.
-  # Fall back to listing by the unique label.
+  # Some CLI builds return text or report an error after the API accepted the
+  # request. Poll by the unique label before attempting a second create.
   if [[ -z "$rip_id" ]]; then
-    sleep 2
-    rip_id="$(find_reserved_ip_id_by_label "$label")"
+    rip_id="$(wait_reserved_ip_id_by_label "$label" 15 || true)"
+  fi
+
+  # If the CLI command itself failed and no resource appeared, use the
+  # documented REST API as a fallback. This avoids depending on a particular
+  # vultr-cli output format while still preventing duplicate creates after a
+  # successful but poorly formatted CLI response.
+  if [[ -z "$rip_id" && "$cli_rc" -ne 0 ]]; then
+    api_data="$(jq -n \
+      --arg region "$REGION" \
+      --arg ip_type "v4" \
+      --arg label "$label" \
+      '{region:$region,ip_type:$ip_type,label:$label}')"
+    api_out="$(vultr_api_request POST "/reserved-ips" "$api_data" 2>/tmp/refreship-vultr-rip-api-create.err || true)"
+    rip_id="$(echo "$api_out" | jq -r "$jq_reserved_ips | .[0].id // empty" 2>/dev/null || true)"
+    if [[ -n "$rip_id" ]]; then
+      out="$api_out"
+      rip_ip="$(echo "$api_out" | jq -r "$jq_reserved_ips | .[0].ip // .[0].subnet // empty" 2>/dev/null || true)"
+    fi
   fi
 
   if [[ -z "$rip_id" ]]; then
     err "Reserved IP creation failed or the new ID could not be found. CLI output/error:"
     [[ -n "$out" ]] && echo "$out" >&2
     cat /tmp/refreship-vultr-rip-create.err >&2 2>/dev/null || true
+    cat /tmp/refreship-vultr-rip-api-create.err >&2 2>/dev/null || true
     return 1
   fi
 
   if [[ -z "${rip_ip:-}" ]]; then
-    sleep 2
     rip_ip="$(get_reserved_ip_address "$rip_id")"
   fi
 
   echo "$rip_id"
 }
 
+wait_reserved_ip_attached() {
+  local rip_id="$1" attempts="${2:-20}" attempt json attached_to
+  for ((attempt=1; attempt<=attempts; attempt++)); do
+    json="$(get_reserved_ip_json "$rip_id")"
+    attached_to="$(echo "$json" | jq -r "$jq_reserved_ips | .[0].instance_id // empty" 2>/dev/null || true)"
+    if [[ "$attached_to" == "$INSTANCE_ID" ]]; then
+      log "Reserved IP $rip_id is attached to instance $INSTANCE_ID."
+      return 0
+    fi
+    if [[ -n "$attached_to" && "$attached_to" != "$INSTANCE_ID" ]]; then
+      err "Reserved IP $rip_id is attached to a different instance: $attached_to"
+      return 1
+    fi
+    [[ "$attempt" -lt "$attempts" ]] && sleep 2
+  done
+  err "Reserved IP $rip_id was not confirmed as attached to instance $INSTANCE_ID."
+  return 1
+}
+
+attach_reserved_ip_api() {
+  local rip_id="$1" data
+  data="$(jq -n --arg instance_id "$INSTANCE_ID" '{instance_id:$instance_id}')"
+  vultr_api_request POST "/reserved-ips/$rip_id/attach" "$data"
+}
+
 attach_reserved_ip() {
   local rip_id="$1"
+  local cli_out cli_err
   [[ -z "$rip_id" ]] && { err "attach_reserved_ip called with empty ID"; return 1; }
   missing_config INSTANCE_ID || return 1
 
   info "Attaching Reserved IP $rip_id to instance $INSTANCE_ID..."
-  vc reserved-ip attach "$rip_id" --instance-id="$INSTANCE_ID" >/tmp/refreship-vultr-rip-attach.out 2>/tmp/refreship-vultr-rip-attach.err || {
-    err "Vultr attach failed:"
-    cat /tmp/refreship-vultr-rip-attach.err >&2 2>/dev/null || true
+  cli_out="/tmp/refreship-vultr-rip-attach.out"
+  cli_err="/tmp/refreship-vultr-rip-attach.err"
+  if ! vc reserved-ip attach "$rip_id" --instance-id="$INSTANCE_ID" >"$cli_out" 2>"$cli_err"; then
+    warn "vultr-cli attach failed; checking whether the API applied it anyway."
+  fi
+
+  if wait_reserved_ip_attached "$rip_id" 10; then
+    return 0
+  fi
+
+  warn "Reserved IP attach was not confirmed through vultr-cli. Retrying through the Vultr API..."
+  if ! attach_reserved_ip_api "$rip_id" >/tmp/refreship-vultr-rip-api-attach.out 2>/tmp/refreship-vultr-rip-api-attach.err; then
+    if wait_reserved_ip_attached "$rip_id" 20; then
+      return 0
+    fi
+    err "Vultr API attach failed:"
+    cat "$cli_out" >&2 2>/dev/null || true
+    cat "$cli_err" >&2 2>/dev/null || true
+    cat /tmp/refreship-vultr-rip-api-attach.err >&2 2>/dev/null || true
+    return 1
+  fi
+
+  wait_reserved_ip_attached "$rip_id" 20 || {
+    err "Vultr accepted the attach request but the Reserved IP is still not attached."
+    cat "$cli_out" >&2 2>/dev/null || true
+    cat "$cli_err" >&2 2>/dev/null || true
+    cat /tmp/refreship-vultr-rip-api-attach.out >&2 2>/dev/null || true
     return 1
   }
-  sleep 3
 }
 
 detach_reserved_ip() {
