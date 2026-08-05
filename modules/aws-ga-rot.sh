@@ -278,6 +278,11 @@ get_accelerator_name() {
   get_accelerator_json "$arn" | jq -r '.Accelerator.Name // empty' 2>/dev/null || true
 }
 
+get_accelerator_enabled() {
+  local arn="$1"
+  get_accelerator_json "$arn" | jq -r 'if (.Accelerator | has("Enabled")) then .Accelerator.Enabled else empty end' 2>/dev/null || true
+}
+
 wait_accelerator_deployed() {
   local arn="$1" label="${2:-accelerator}" i status
   for i in {1..90}; do
@@ -295,7 +300,7 @@ wait_accelerator_disabled() {
   local arn="$1" label="${2:-accelerator}" i json enabled status
   for i in {1..90}; do
     json="$(get_accelerator_json "$arn")"
-    enabled="$(echo "$json" | jq -r '.Accelerator.Enabled // empty' 2>/dev/null || true)"
+    enabled="$(echo "$json" | jq -r 'if (.Accelerator | has("Enabled")) then .Accelerator.Enabled else empty end' 2>/dev/null || true)"
     status="$(echo "$json" | jq -r '.Accelerator.Status // empty' 2>/dev/null || true)"
     if [[ "$enabled" == "false" && "$status" == "DEPLOYED" ]]; then
       log "$label is disabled and stable."
@@ -537,7 +542,7 @@ delete_accelerator_safely() {
   }
   info "Disabling accelerator before deletion..."
   local enabled
-  enabled="$(get_accelerator_json "$arn" | jq -r '.Accelerator.Enabled // empty' 2>/dev/null || true)"
+  enabled="$(get_accelerator_enabled "$arn")"
   if [[ "$enabled" == "true" ]]; then
     if ! aws_cli globalaccelerator update-accelerator --accelerator-arn "$arn" --no-enabled >/dev/null 2>&1; then
       err "Could not disable accelerator '$name'. I will not delete it."
@@ -786,7 +791,7 @@ verify_current_target() {
   name="$(echo "$json" | jq -r '.Accelerator.Name // empty')"
   [[ -z "$name" ]] && { err "Configured accelerator was not found. Run discovery again."; return 1; }
   status="$(echo "$json" | jq -r '.Accelerator.Status // empty')"
-  enabled="$(echo "$json" | jq -r '.Accelerator.Enabled // empty')"
+  enabled="$(echo "$json" | jq -r 'if (.Accelerator | has("Enabled")) then .Accelerator.Enabled else empty end')"
   ips="$(get_accelerator_ips "$CURRENT_ACCELERATOR_ARN" | paste -sd ',' -)"
   lcount="$(aws_cli globalaccelerator list-listeners --accelerator-arn "$CURRENT_ACCELERATOR_ARN" --query 'length(Listeners)' --output text 2>/dev/null || echo 0)"
 
@@ -959,7 +964,7 @@ status() {
       json="$(get_accelerator_json "$CURRENT_ACCELERATOR_ARN")"
       name="$(echo "$json" | jq -r '.Accelerator.Name // empty' 2>/dev/null || true)"
       status="$(echo "$json" | jq -r '.Accelerator.Status // empty' 2>/dev/null || true)"
-      enabled="$(echo "$json" | jq -r '.Accelerator.Enabled // empty' 2>/dev/null || true)"
+      enabled="$(echo "$json" | jq -r 'if (.Accelerator | has("Enabled")) then .Accelerator.Enabled else empty end' 2>/dev/null || true)"
       ips="$(get_accelerator_ips "$CURRENT_ACCELERATOR_ARN" | paste -sd ',' -)"
       dns="$(echo "$json" | jq -r '.Accelerator.DnsName // empty' 2>/dev/null || true)"
       listeners="$(aws_cli globalaccelerator list-listeners --accelerator-arn "$CURRENT_ACCELERATOR_ARN" --query 'length(Listeners)' --output text 2>/dev/null || echo '?')"
