@@ -75,6 +75,24 @@ test_vultr_refuses_to_create_when_reserved_ip_list_fails() {
   fi
 }
 
+test_vultr_empty_reserved_ip_list_is_successful_no_match() {
+  load_functions "$ROOT_DIR/modules/vultr-cf-ip-rotator.sh" "$TMP_DIR/vultr-empty-list-functions.sh"
+  jq_reserved_ips='def items:
+    if type == "array" then .
+    elif has("reserved_ips") then .reserved_ips
+    elif has("reserved_ip") then [.reserved_ip]
+    else [] end;
+    items'
+  INSTANCE_ID="server-1"
+  CURRENT_RESERVED_IP_ID=""
+  RIP_PREFIX="refreship-rip"
+  load_config() { :; }
+  vc_json() { printf '%s\n' '{"reserved_ips":[]}'; }
+
+  result="$(find_current_managed_reserved_ip_id)"
+  [[ -z "$result" ]] || fail "Empty Vultr Reserved IP list unexpectedly returned '$result'"
+}
+
 test_vultr_creates_and_attaches_new_ip() {
   load_functions "$ROOT_DIR/modules/vultr-cf-ip-rotator.sh" "$TMP_DIR/vultr-create-functions.sh"
   jq_reserved_ips='def items:
@@ -225,6 +243,7 @@ test_jq_preserves_disabled_false() {
 
 test_vultr_uses_attached_ip_without_label_prefix
 test_vultr_refuses_to_create_when_reserved_ip_list_fails
+test_vultr_empty_reserved_ip_list_is_successful_no_match
 test_vultr_creates_and_attaches_new_ip
 test_vultr_api_fallback_creates_ip
 test_vultr_attach_api_fallback

@@ -467,6 +467,7 @@ find_current_managed_reserved_ip_id() {
   # unmanaged IP on every refresh.
   by_attached="$(echo "$rips_json" | jq -r --arg iid "${INSTANCE_ID:-}" "$jq_reserved_ips | map(select((.instance_id // \"\") == \$iid)) | .[0].id // empty" 2>/dev/null || true)"
   [[ -n "$by_attached" ]] && echo "$by_attached"
+  return 0
 }
 
 find_reserved_ip_id_by_label() {
