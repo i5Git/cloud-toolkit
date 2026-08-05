@@ -4,6 +4,14 @@ All notable changes to Cloud Toolkit are documented here.
 
 The project follows semantic versioning.
 
+## [1.0.4] - 2026-08-05
+
+### Fixed
+
+- Selecting a Vultr instance with no attached Reserved IP now automatically
+  starts the create, attach, and verification flow.
+- The discovery menu no longer stops after only saving an empty configuration.
+
 ## [1.0.3] - 2026-08-05
 
 ### Fixed

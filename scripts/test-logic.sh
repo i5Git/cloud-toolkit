@@ -156,6 +156,25 @@ test_vultr_attach_api_fallback() {
   [[ "$API_ATTACH_CALLED" -eq 1 ]] || fail "Vultr API attach fallback was not called"
 }
 
+test_vultr_discovery_auto_creates_when_none_attached() {
+  load_functions "$ROOT_DIR/modules/vultr-cf-ip-rotator.sh" "$TMP_DIR/vultr-discovery-functions.sh"
+  warn() { :; }
+  log() { :; }
+  show_config_short() { :; }
+  CREATE_OR_VERIFY_CALLED=0
+  create_or_verify_secondary() {
+    CREATE_OR_VERIFY_CALLED=1
+    return 0
+  }
+
+  finish_vultr_discovery 0 || fail "Vultr discovery auto-create branch failed"
+  [[ "$CREATE_OR_VERIFY_CALLED" -eq 1 ]] || fail "Vultr discovery did not auto-create when none was attached"
+
+  CREATE_OR_VERIFY_CALLED=0
+  finish_vultr_discovery 1 || fail "Vultr discovery existing-IP branch failed"
+  [[ "$CREATE_OR_VERIFY_CALLED" -eq 0 ]] || fail "Vultr discovery created an IP when one was already attached"
+}
+
 test_global_accelerator_cleanup_order_and_failure() {
   load_functions "$ROOT_DIR/modules/aws-ga-rot.sh" "$TMP_DIR/aws-functions.sh"
   CALL_LOG="$TMP_DIR/aws-calls.log"
@@ -209,6 +228,7 @@ test_vultr_refuses_to_create_when_reserved_ip_list_fails
 test_vultr_creates_and_attaches_new_ip
 test_vultr_api_fallback_creates_ip
 test_vultr_attach_api_fallback
+test_vultr_discovery_auto_creates_when_none_attached
 test_global_accelerator_cleanup_order_and_failure
 test_jq_preserves_disabled_false
 
