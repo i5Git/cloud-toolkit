@@ -608,17 +608,118 @@ attach_reserved_ip() {
 }
 
 detach_reserved_ip() {
-  local rip_id="$1"
+  local rip_id="$1" json attached_to cli_out cli_err
   [[ -z "$rip_id" ]] && return 0
+  load_config
+  missing_config INSTANCE_ID || return 1
+
+  json="$(get_reserved_ip_json "$rip_id")"
+  if [[ -z "$json" ]]; then
+    err "Could not inspect Reserved IP $rip_id before detaching."
+    return 1
+  fi
+  attached_to="$(echo "$json" | jq -r "$jq_reserved_ips | .[0].instance_id // empty" 2>/dev/null || true)"
+  [[ -z "$attached_to" ]] && return 0
+  if [[ "$attached_to" != "$INSTANCE_ID" ]]; then
+    err "Reserved IP $rip_id is attached to a different instance: $attached_to"
+    return 1
+  fi
+
   info "Detaching old Reserved IP $rip_id..."
-  vc reserved-ip detach "$rip_id" >/dev/null 2>&1 || true
+  cli_out="/tmp/refreship-vultr-rip-detach.out"
+  cli_err="/tmp/refreship-vultr-rip-detach.err"
+  vc reserved-ip detach "$rip_id" >"$cli_out" 2>"$cli_err" || true
+  if wait_reserved_ip_detached "$rip_id" 10; then
+    return 0
+  fi
+
+  warn "vultr-cli did not confirm detachment; retrying through the Vultr API..."
+  if ! vultr_api_request POST "/reserved-ips/$rip_id/detach" > /tmp/refreship-vultr-rip-api-detach.out 2>/tmp/refreship-vultr-rip-api-detach.err; then
+    err "Vultr API detach failed:"
+    cat "$cli_out" >&2 2>/dev/null || true
+    cat "$cli_err" >&2 2>/dev/null || true
+    cat /tmp/refreship-vultr-rip-api-detach.err >&2 2>/dev/null || true
+    return 1
+  fi
+  wait_reserved_ip_detached "$rip_id" 20 || {
+    err "Reserved IP $rip_id is still attached after the detach request."
+    return 1
+  }
+}
+
+wait_reserved_ip_detached() {
+  local rip_id="$1" attempts="${2:-20}" attempt json attached_to
+  for ((attempt=1; attempt<=attempts; attempt++)); do
+    json="$(get_reserved_ip_json "$rip_id")"
+    if [[ -n "$json" ]]; then
+      attached_to="$(echo "$json" | jq -r "$jq_reserved_ips | .[0].instance_id // empty" 2>/dev/null || true)"
+      if [[ -z "$attached_to" ]]; then
+        log "Reserved IP $rip_id is detached."
+        return 0
+      fi
+    fi
+    [[ "$attempt" -lt "$attempts" ]] && sleep 2
+  done
+  return 1
+}
+
+wait_reserved_ip_deleted() {
+  local rip_id="$1" attempts="${2:-20}" attempt rips_json exists
+  for ((attempt=1; attempt<=attempts; attempt++)); do
+    rips_json="$(vc_json reserved-ip list --per-page 500 2>/dev/null || true)"
+    if echo "$rips_json" | jq -e 'type == "array" or (type == "object" and (has("reserved_ips") or has("reserved_ip")))' >/dev/null 2>&1; then
+      exists="$(echo "$rips_json" | jq -r --arg id "$rip_id" "$jq_reserved_ips | map(select(.id == \$id)) | length" 2>/dev/null || echo 1)"
+      if [[ "$exists" == "0" ]]; then
+        log "Reserved IP $rip_id is released."
+        return 0
+      fi
+    fi
+    [[ "$attempt" -lt "$attempts" ]] && sleep 2
+  done
+  return 1
 }
 
 delete_reserved_ip() {
-  local rip_id="$1"
+  local rip_id="$1" api_err
   [[ -z "$rip_id" ]] && return 0
-  info "Deleting old managed Reserved IP $rip_id..."
-  vc reserved-ip delete "$rip_id" >/dev/null 2>&1 || true
+  detach_reserved_ip "$rip_id" || return 1
+  info "Releasing Reserved IP $rip_id..."
+  api_err="/tmp/refreship-vultr-rip-api-delete.err"
+  if ! vultr_api_request DELETE "/reserved-ips/$rip_id" >/tmp/refreship-vultr-rip-api-delete.out 2>"$api_err"; then
+    err "Vultr REST delete failed for Reserved IP $rip_id:"
+    cat "$api_err" >&2 2>/dev/null || true
+    return 1
+  fi
+  wait_reserved_ip_deleted "$rip_id" 20 || {
+    err "Vultr accepted deletion but Reserved IP $rip_id is still listed."
+    return 1
+  }
+}
+
+cleanup_old_managed_reserved_ips() {
+  local keep_id="$1" rips_json ids rip_id failed
+  failed=0
+  rips_json="$(vc_json reserved-ip list --per-page 500 2>/dev/null || true)"
+  if ! echo "$rips_json" | jq -e 'type == "array" or (type == "object" and (has("reserved_ips") or has("reserved_ip")))' >/dev/null 2>&1; then
+    err "Could not list Reserved IPs while cleaning old toolkit IPs."
+    return 1
+  fi
+
+  ids="$(echo "$rips_json" | jq -r \
+    --arg keep "$keep_id" \
+    --arg prefix "${RIP_PREFIX:-refreship-rip}" \
+    --arg region "${REGION:-}" \
+    "$jq_reserved_ips | .[] | select(.id != \$keep and ((.label // \"\") | startswith(\$prefix)) and ((.region // \"\") == \$region)) | .id" 2>/dev/null || true)"
+
+  while IFS= read -r rip_id; do
+    [[ -z "$rip_id" ]] && continue
+    info "Cleaning old toolkit Reserved IP: $rip_id"
+    if ! delete_reserved_ip "$rip_id"; then
+      failed=1
+    fi
+  done <<< "$ids"
+
+  return "$failed"
 }
 
 get_default_iface() {
@@ -911,10 +1012,19 @@ refresh_ip() {
 
   if [[ -n "$old_id" && "$old_id" != "$new_id" && "${DELETE_REPLACED_RESERVED_IP:-$DEFAULT_DELETE_REPLACED_RESERVED_IP}" == "true" ]]; then
     remove_linux_ip "$old_ip" "$old_prefix"
-    detach_reserved_ip "$old_id"
-    delete_reserved_ip "$old_id"
+    if ! delete_reserved_ip "$old_id"; then
+      warn "The new IP is active, but the previous Reserved IP could not be released."
+      return 1
+    fi
   elif [[ -n "$old_id" && "$old_id" != "$new_id" ]]; then
     warn "Old Reserved IP '$old_id' ($old_ip) was kept by configuration."
+  fi
+
+  if [[ "${DELETE_REPLACED_RESERVED_IP:-$DEFAULT_DELETE_REPLACED_RESERVED_IP}" == "true" ]]; then
+    if ! cleanup_old_managed_reserved_ips "$new_id"; then
+      warn "The new IP is active, but one or more older toolkit Reserved IPs could not be released."
+      return 1
+    fi
   fi
 
   log "Done: $SUBDOMAIN now points to $new_ip"
